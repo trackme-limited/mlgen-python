@@ -8,6 +8,9 @@ patterns for multiple entities, sending them to Splunk via HEC.
 Entities can run in normal mode (baseline), lower_outlier mode (dip), or
 upper_outlier mode (spike) to test outlier detection thresholds.
 
+One short-burst entity keeps that steady seasonal baseline except for a
+single historical spike, so a short-lived burst can inflate an upper bound.
+
 Each container run gets a unique instance_id, so restarting the container
 creates a fresh instance that can be tracked independently in TrackMe.
 """
@@ -68,6 +71,16 @@ def load_config() -> dict:
         "num_flat_lower_outlier": int(os.environ.get("NUM_FLAT_LOWER_OUTLIER", "1")),
         # Behavior-change entities (progressive ramp-up then baseline shift)
         "num_behavior_change": int(os.environ.get("NUM_BEHAVIOR_CHANGE", "1")),
+        # Short-burst entity: one historical spike on a steady seasonal baseline.
+        # The spike stays in the past relative to generation time, then the
+        # series returns to normal and stays there.
+        "num_short_burst": int(os.environ.get("NUM_SHORT_BURST", "1")),
+        "short_burst_offset_days": int(os.environ.get("SHORT_BURST_OFFSET_DAYS", "37")),
+        "short_burst_duration_hours": int(
+            os.environ.get("SHORT_BURST_DURATION_HOURS", "24")
+        ),
+        "short_burst_ramp_hours": int(os.environ.get("SHORT_BURST_RAMP_HOURS", "2")),
+        "short_burst_multiplier": float(os.environ.get("SHORT_BURST_MULTIPLIER", "5")),
         # Outlier variation percentage (applied as +/- to baseline)
         "variation_pct": int(os.environ.get("VARIATION_PCT", "75")),
         # Anomaly cycling: comma-separated hours for anomaly and normal durations
@@ -144,6 +157,47 @@ def load_config() -> dict:
 
 def validate_config(config: dict):
     """Validate related configuration values before generation starts."""
+    count = config["num_short_burst"]
+    if count < 0:
+        raise ValueError("NUM_SHORT_BURST must be zero or greater")
+    if count > 0:
+        offset_days = config["short_burst_offset_days"]
+        duration_hours = config["short_burst_duration_hours"]
+        ramp_hours = config["short_burst_ramp_hours"]
+        multiplier = config["short_burst_multiplier"]
+        if offset_days <= 0:
+            raise ValueError("SHORT_BURST_OFFSET_DAYS must be greater than zero")
+        if duration_hours <= 0:
+            raise ValueError("SHORT_BURST_DURATION_HOURS must be greater than zero")
+        if ramp_hours < 0:
+            raise ValueError("SHORT_BURST_RAMP_HOURS must be zero or greater")
+        if ramp_hours * 2 > duration_hours:
+            raise ValueError(
+                "SHORT_BURST_RAMP_HOURS must fit twice inside "
+                "SHORT_BURST_DURATION_HOURS"
+            )
+        if multiplier <= 1:
+            raise ValueError("SHORT_BURST_MULTIPLIER must be greater than 1")
+        # The whole pulse has to sit in the past and inside backfill. A 60-day
+        # floor keeps the default spike inside a typical training window;
+        # BACKFILL_DAYS defaults to 90.
+        if config["backfill_days"] < 60:
+            raise ValueError(
+                "BACKFILL_DAYS must be at least 60 when NUM_SHORT_BURST is "
+                "enabled so the spike lands inside the model training window"
+            )
+        half_days = duration_hours / 48.0
+        earliest_days_ago = offset_days + half_days
+        if earliest_days_ago > config["backfill_days"]:
+            raise ValueError(
+                "BACKFILL_DAYS must extend past the short burst "
+                f"(it starts {earliest_days_ago:.2f} days before generation time)"
+            )
+        if offset_days <= half_days:
+            raise ValueError(
+                "SHORT_BURST_OFFSET_DAYS must keep the whole burst in the past"
+            )
+
     profile = config["qualification_profile"]
     if profile == "off":
         config["qualification_profile"] = ""
@@ -312,6 +366,20 @@ BEHAVIOR_CHANGE_CATALOG = [
     },
 ]
 
+# Short-burst entity — a steady seasonal baseline with one historical spike.
+# The spike is centered SHORT_BURST_OFFSET_DAYS before generation time, lasts
+# SHORT_BURST_DURATION_HOURS (cosine ramps on each side, plateau at
+# SHORT_BURST_MULTIPLIER), then the series returns to normal and stays there.
+# Narrow ranges keep the noise small on top of the usual day/hour seasonality.
+# Timing comes from config so the same shape can be shifted without a new ref.
+SHORT_BURST_CATALOG = [
+    {
+        "ref": "metrics:short_burst:bounds_inflation",
+        "dcount_hosts": (490, 510),
+        "events_count": (1_960_000, 2_040_000),
+    },
+]
+
 # Default-on qualification pair. Both entities deliberately share a baseline and
 # deterministic sample stream. Their only intended difference is the training
 # mode selected for their TrackMe models.
@@ -332,7 +400,8 @@ class EntityProfile:
     def __init__(self, ref: str, behavior: str, baseline: dict, scale_factor: float,
                  flat: bool = False, short_cycle_hours: int | None = None,
                  behavior_change: dict | None = None,
-                 qualification: dict | None = None):
+                 qualification: dict | None = None,
+                 short_burst: dict | None = None):
         self.ref = ref
         self.behavior = behavior  # "normal", "lower_outlier", "upper_outlier"
         self.baseline = baseline  # {"dcount_hosts": (lo, hi), "events_count": (lo, hi)}
@@ -344,6 +413,11 @@ class EntityProfile:
         # Set by main() after backfill timeline is known.
         self.behavior_change = behavior_change
         self.qualification = qualification
+
+        # Short burst: one historical spike, then a steady baseline.
+        # Dict with keys: offset_days, duration_hours, ramp_hours, multiplier,
+        # reference_time. reference_time is set by main() at generation start.
+        self.short_burst = short_burst
 
         # Short-cycle anomaly: fixed anomaly duration (hours), normal = 24 - anomaly
         # When set, this entity uses its own durations instead of the global lists.
@@ -601,6 +675,42 @@ def build_entity_profiles(config: dict, rng: random.Random) -> list[EntityProfil
                     )
                 )
 
+    # 6. Short-burst entities (one historical spike, then a steady baseline).
+    # Appended last so the shared backfill RNG for earlier entities is unchanged.
+    # scale_factor stays 1 so the configured multiplier is the spike ratio.
+    burst_catalog = list(SHORT_BURST_CATALOG)
+    for i in range(config["num_short_burst"]):
+        if i < len(burst_catalog):
+            entry = burst_catalog[i]
+            ref = entry["ref"]
+            baseline = {
+                "dcount_hosts": entry["dcount_hosts"],
+                "events_count": entry["events_count"],
+            }
+        else:
+            ref = f"{config['entity_prefix']}_short_burst_{i + 1:03d}"
+            baseline = {
+                "dcount_hosts": (490, 510),
+                "events_count": (1_960_000, 2_040_000),
+            }
+        profiles.append(
+            EntityProfile(
+                ref=ref,
+                behavior="normal",
+                baseline=baseline,
+                scale_factor=1.0,
+                flat=False,
+                short_burst={
+                    "offset_days": config["short_burst_offset_days"],
+                    "duration_hours": config["short_burst_duration_hours"],
+                    "ramp_hours": config["short_burst_ramp_hours"],
+                    "multiplier": config["short_burst_multiplier"],
+                    # Anchored in main() once generation time is known.
+                    "reference_time": None,
+                },
+            )
+        )
+
     return profiles
 
 
@@ -733,6 +843,51 @@ def log_qualification_checkpoints(
         )
 
 
+def short_burst_multiplier(dt: datetime, burst: dict) -> float:
+    """Return the volume multiplier for one historical burst.
+
+    The window is centered ``offset_days`` before ``reference_time`` and lasts
+    ``duration_hours``. Cosine ramps of ``ramp_hours`` on each side rise from
+    1 to ``multiplier`` and fall back to 1. Every other timestamp, including
+    continuous generation, returns 1.
+    """
+    reference = burst["reference_time"]
+    if reference is None:
+        raise ValueError("short burst reference_time is not initialized")
+
+    duration_hours = float(burst["duration_hours"])
+    ramp_hours = float(burst["ramp_hours"])
+    peak = float(burst["multiplier"])
+    center = reference - timedelta(days=burst["offset_days"])
+    half = timedelta(hours=duration_hours) / 2
+    start = center - half
+    end = center + half
+    if dt < start or dt >= end:
+        return 1.0
+
+    elapsed_hours = (dt - start).total_seconds() / 3600.0
+    if ramp_hours <= 0:
+        progress = 1.0
+    elif elapsed_hours <= ramp_hours:
+        progress = 0.5 * (1.0 - math.cos(math.pi * elapsed_hours / ramp_hours))
+    elif elapsed_hours >= duration_hours - ramp_hours:
+        remaining = duration_hours - elapsed_hours
+        progress = 0.5 * (1.0 - math.cos(math.pi * remaining / ramp_hours))
+    else:
+        progress = 1.0
+    return 1.0 + (peak - 1.0) * progress
+
+
+def initialize_short_burst_timeline(
+    entities: list[EntityProfile],
+    reference_time: datetime,
+):
+    """Anchor each short burst to generation time so the spike stays in the past."""
+    for entity in entities:
+        if entity.short_burst is not None:
+            entity.short_burst["reference_time"] = reference_time
+
+
 def generate_metric(
     dt: datetime,
     entity: EntityProfile,
@@ -808,6 +963,16 @@ def generate_metric(
         dcount_hi = int(dcount_hi * bc_mult)
         events_lo = int(events_lo * bc_mult)
         events_hi = int(events_hi * bc_mult)
+
+    # One historical spike on an otherwise steady baseline. Applied during
+    # backfill as well as later reads of that same timestamp. Outside the
+    # window the multiplier is 1, so continuous generation stays normal.
+    if entity.short_burst is not None:
+        burst_mult = short_burst_multiplier(dt, entity.short_burst)
+        dcount_lo = int(dcount_lo * burst_mult)
+        dcount_hi = int(dcount_hi * burst_mult)
+        events_lo = int(events_lo * burst_mult)
+        events_hi = int(events_hi * burst_mult)
 
     # Apply seasonality (skipped for flat entities like IT ops metrics).
     # Qualification entities use daily hour-of-day seasonality without a
@@ -1022,8 +1187,10 @@ def run_backfill(
     event_count = 0
     while current_time <= end_time:
         for entity in entities:
-            # During backfill, all entities use normal behavior (variation=0)
-            # to build a clean baseline for ML training
+            # variation=0 keeps anomaly cycling off so history is a clean
+            # baseline. Time-based shapes (behavior change, short burst) still
+            # apply inside generate_metric, which is what places the single
+            # historical spike inside the training window.
             metric = generate_metric(
                 current_time, entity, 0, instance_id, seasonality_mode, rng,
             )
@@ -1222,12 +1389,16 @@ def main():
     rng = random.Random(42)
     entities = build_entity_profiles(config, rng)
 
-    # Set behavior-change timeline now that we know backfill_days
-    backfill_start = datetime.now(timezone.utc) - timedelta(days=config["backfill_days"])
+    # Set behavior-change and short-burst timelines from the same generation
+    # time. The burst is centered on this instant minus its offset, so it
+    # stays in the past whichever day the generator starts.
+    reference_time = datetime.now(timezone.utc)
+    backfill_start = reference_time - timedelta(days=config["backfill_days"])
     for entity in entities:
         if entity.behavior_change is not None:
             entity.behavior_change["backfill_start"] = backfill_start
             entity.behavior_change["backfill_days"] = config["backfill_days"]
+    initialize_short_burst_timeline(entities, reference_time)
 
     # DISABLE_ALL_ANOMALIES: override all outlier behaviors to normal,
     # except for any entities listed in KEEP_ANOMALIES_ENTITIES
@@ -1253,6 +1424,7 @@ def main():
     total_entities = len(entities)
     short_cycle_count = sum(1 for e in entities if e.short_cycle_hours is not None)
     bc_count = sum(1 for e in entities if e.behavior_change is not None)
+    burst_count = sum(1 for e in entities if e.short_burst is not None)
     seasonal_normal = sum(
         1
         for e in entities
@@ -1262,6 +1434,7 @@ def main():
             and e.short_cycle_hours is None
             and e.behavior_change is None
             and e.qualification is None
+            and e.short_burst is None
         )
     )
     seasonal_lower = sum(1 for e in entities if e.behavior == "lower_outlier" and not e.flat and e.short_cycle_hours is None)
@@ -1309,6 +1482,22 @@ def main():
                         e.ref, bc["ramp_start_pct"],
                         bc["backfill_days"] - bc["change_days"],
                         bc["shift_pct"])
+    logger.info("  Short-burst entities (one historical spike, then normal):")
+    logger.info("    Count:            %d", burst_count)
+    for e in entities:
+        if e.short_burst is not None:
+            sb = e.short_burst
+            center = sb["reference_time"] - timedelta(days=sb["offset_days"])
+            logger.info(
+                "    %s: peak %.4gx, %dh wide (%dh ramps each side), "
+                "centered %s (%d days before generation)",
+                e.ref,
+                sb["multiplier"],
+                sb["duration_hours"],
+                sb["ramp_hours"],
+                center.strftime("%Y-%m-%d %H:%M UTC"),
+                sb["offset_days"],
+            )
     qualification_entities = [e for e in entities if e.qualification is not None]
     logger.info("  Qualification profile: %s", config["qualification_profile"] or "off")
     if qualification_entities:
@@ -1333,7 +1522,9 @@ def main():
 
     # Log entity details
     for entity in entities:
-        if entity.behavior_change is not None:
+        if entity.short_burst is not None:
+            entity_type = "short-burst"
+        elif entity.behavior_change is not None:
             entity_type = "behavior-change"
         elif entity.qualification is not None:
             entity_type = f"qualification-{entity.qualification['role']}"
