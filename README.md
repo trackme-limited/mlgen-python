@@ -14,6 +14,7 @@ ML Gen generates synthetic time-series data for testing and qualifying TrackMe's
 - **Short-cycle entities**: three entities with short daily anomaly/recovery cycles for live demos
 - **Flat entities**: IT ops / metrics collection entities with no seasonality for `time_factor=none` demos
 - **Behavior-change entities**: progressive data onboarding ramp-up followed by a baseline shift — demonstrates ML model retraining / adaptation
+- **Short-lived burst**: one steady seasonal entity with a single historical spike (default: 5× for 24h, centered 37 days before generation) that then stays normal, so a past burst can keep an ML upper bound inflated
 - **Incremental A/B qualification**: default-on, deterministic paired entities demonstrate what a full model forgets and an incremental model retains without altering other entities
 - **Instance tracking**: each container run gets a unique `instance_id` (auto-generated or fixed via config) — restart the container to get a fresh instance for TrackMe
 - **Backfill support**: populate historical data (default: 90 days) for ML model training, then automatically transitions to continuous generation
@@ -81,7 +82,7 @@ docker compose build --no-cache && docker compose up -d
 
 The generator is fully automated — no mode switching needed:
 
-1. **Backfill phase**: generates `BACKFILL_DAYS` (default: 90) of historical data for all entities using **normal behavior** (clean baseline for ML model training). **Skipped** when `INSTANCE_ID` is set (data already exists in Splunk).
+1. **Backfill phase**: generates `BACKFILL_DAYS` (default: 90) of historical data for all entities using **normal behavior** (clean baseline for ML model training). The short-burst entity is the exception inside that history: its single spike is written during backfill, then it returns to the steady baseline. **Skipped** when `INSTANCE_ID` is set (data already exists in Splunk).
 2. **Gap fill**: any time gap between the end of backfill and the start of continuous generation is automatically filled so there are no missing data points in Splunk.
 3. **Continuous phase**: automatically transitions to real-time generation where each entity follows its assigned behavior — normal entities stay normal, outlier entities immediately start producing anomalies with automatic cycling
 
@@ -118,6 +119,7 @@ All settings are controlled via the `.env` file (copy from `.env.example`):
 | `NUM_FLAT_NORMAL` | `1` | Flat entities (no seasonality) generating normal data |
 | `NUM_FLAT_LOWER_OUTLIER` | `1` | Flat entities (no seasonality) generating lower-bound outliers |
 | `NUM_BEHAVIOR_CHANGE` | `1` | Entities with progressive ramp-up then baseline shift (for ML adaptation demos) |
+| `NUM_SHORT_BURST` | `1` | Steady seasonal entities with one historical spike (see [Short-Lived Burst](#short-lived-burst-ml-upper-bound-inflation)). `0` omits them |
 
 In addition to the above, 3 short-cycle entities are always included (see [Short-Cycle Entities](#short-cycle-entities-daily-anomalyrecovery) below).
 
@@ -128,6 +130,19 @@ In addition to the above, 3 short-cycle entities are always included (see [Short
 | `VARIATION_PCT` | `75` | Variation percentage for outlier entities (e.g., 75 = ±75% from baseline) |
 | `ANOMALY_DURATIONS` | `12,24,48` | Comma-separated hours — how long each regular anomaly lasts (random pick) |
 | `NORMAL_DURATIONS` | `48,72,96,168` | Comma-separated hours — how long normal lasts between regular anomalies (random pick) |
+
+### Short-Lived Burst
+
+These apply when `NUM_SHORT_BURST` is greater than zero. Defaults place one 24-hour spike about 37 days before generation time, inside the default 90-day backfill and inside a 60-day training window.
+
+| Variable | Default | Description |
+|---|---|---|
+| `SHORT_BURST_OFFSET_DAYS` | `37` | Days before generation time that the burst is centered (default sits in the 35–40 day / 5–6 week range) |
+| `SHORT_BURST_DURATION_HOURS` | `24` | Width of the burst, including both ramps |
+| `SHORT_BURST_RAMP_HOURS` | `2` | Cosine ramp on each side, inside the duration. `0` is a flat pulse. Twice this value must fit in the duration |
+| `SHORT_BURST_MULTIPLIER` | `5` | Plateau height relative to the seasonal baseline (about 5×) |
+
+`BACKFILL_DAYS` must be at least 60 while this entity is enabled, and long enough to cover the whole burst. The default of 90 does both.
 
 ### Generation Settings
 
@@ -236,6 +251,33 @@ These entities simulate **progressive data onboarding followed by a baseline shi
 The ML model trains on the full 90-day history (including the ramp), so it sees the recent elevated volume as anomalous. This is the perfect use case for demonstrating **model retraining / training adaptation** in TrackMe — the model needs to be retrained to accept the new normal.
 
 Drawn from the `BEHAVIOR_CHANGE_CATALOG` (default entity: `cloud:gcp:pubsub:audit`). Configure with `NUM_BEHAVIOR_CHANGE`.
+
+### Short-Lived Burst (ML Upper-Bound Inflation)
+
+`metrics:short_burst:bounds_inflation` is a steady seasonal series with **one** unusual spike in the past. After that day the signal returns to the baseline and stays there (no anomaly cycling, no second spike). A model trained on the history still sees that spike, which can hold the upper bound up and make later upper outliers hard to detect.
+
+Shape, with the defaults:
+
+1. **Baseline** — same day-of-week and hour-of-day seasonality as the other seasonal entities, with a narrow range (about ±2%) so the noise stays small.
+2. **Burst** — centered `SHORT_BURST_OFFSET_DAYS` before generation time (default **37 days**). The window is `SHORT_BURST_DURATION_HOURS` wide (default **24 hours**). Cosine ramps of `SHORT_BURST_RAMP_HOURS` (default **2 hours**) rise and fall inside that day, and the middle holds at `SHORT_BURST_MULTIPLIER` (default **5**, about 5× the baseline).
+3. **After the burst** — multiplier returns to 1. Continuous generation is normal.
+
+The spike is part of backfill, not of the live anomaly cycle. Leave `INSTANCE_ID` empty so backfill runs; a fixed instance id skips history and the spike is not written. Keep `BACKFILL_DAYS` at 90 (the floor is 60 while `NUM_SHORT_BURST` is enabled) so the spike sits inside a 60–90 day training window. Set `NUM_SHORT_BURST=0` to omit the entity without changing the others. `DISABLE_ALL_ANOMALIES` does not remove the spike: that switch only stops anomaly cycling, and this entity does not cycle.
+
+Because the series is seasonal, use the default time factor (day-of-week and hour-of-day). A fresh run after this code is present:
+
+```bash
+# .env: leave INSTANCE_ID empty
+# BACKFILL_DAYS=90
+# NUM_SHORT_BURST=1
+# SHORT_BURST_OFFSET_DAYS=37
+# SHORT_BURST_DURATION_HOURS=24
+# SHORT_BURST_RAMP_HOURS=2
+# SHORT_BURST_MULTIPLIER=5
+docker compose up -d --build
+```
+
+`docker compose restart` does not reload `.env`. Use `docker compose up -d` after config edits, and `--build` when `ml_gen.py` changed. Startup logs name the entity and the UTC time the spike is centered on. Search for it with `ref=metrics:short_burst:bounds_inflation`. In a last-60-days view the spike is about 5–6 weeks back; points after that day follow the steady seasonal baseline.
 
 ### Full versus Incremental Qualification
 
@@ -360,7 +402,7 @@ Outlier entities don't generate anomalies permanently — they automatically cyc
 
 This reproduces real-world scenarios where issues occur, get addressed, the entity returns to a healthy state, and eventually another incident happens.
 
-During **backfill**, all entities (including outlier ones) generate normal data to ensure a clean ML training baseline.
+During **backfill**, outlier entities generate normal data to ensure a clean ML training baseline. The short-burst entity still writes its single historical spike during backfill; that spike is a fixed window in the past, not an anomaly cycle.
 
 Set `DISABLE_ALL_ANOMALIES=1` to force all entities to normal behavior — useful for generating pure training data.
 

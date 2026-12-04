@@ -67,6 +67,7 @@ Represents a single entity with its own baseline, behavior, and anomaly cycling 
 | `is_in_anomaly` | `bool` | Current anomaly cycling state |
 | `phase_end_time` | `datetime \| None` | When current phase (anomaly/normal) expires |
 | `qualification` | `dict \| None` | Paired A/B scenario definition, role, and timeline |
+| `short_burst` | `dict \| None` | One historical spike: offset, duration, ramps, multiplier, and the generation-time anchor |
 
 Key methods:
 - `is_outlier()` — whether behavior is lower/upper outlier
@@ -105,6 +106,14 @@ Three entity sources, defined as module-level constants:
 entities with a shared baseline and deterministic samples for isolating
 TrackMe full versus incremental training behavior.
 
+6. **`SHORT_BURST_CATALOG`** (1 entry) — Steady seasonal entity
+(`metrics:short_burst:bounds_inflation`) with narrow ranges. One spike is
+centered `SHORT_BURST_OFFSET_DAYS` before generation time, lasts
+`SHORT_BURST_DURATION_HOURS` with cosine ramps of `SHORT_BURST_RAMP_HOURS`
+on each side, and peaks at `SHORT_BURST_MULTIPLIER`. After the window the
+multiplier is 1 and the entity stays normal, so the past spike can keep an
+ML upper bound inflated.
+
 ### Entity Profile Building (`build_entity_profiles()`)
 
 Order of entity creation:
@@ -113,6 +122,7 @@ Order of entity creation:
 3. **Flat entities** — picked from `FLAT_ENTITY_CATALOG` (shuffled with seed 42), split across normal/lower by `NUM_FLAT_*` counts
 4. **Behavior-change entities** — picked from `BEHAVIOR_CHANGE_CATALOG`
 5. **Qualification pair** — appended by default; omitted only for `QUALIFICATION_PROFILE=off`
+6. **Short-burst entity** — appended last (so the shared backfill RNG for earlier entities is unchanged); omitted when `NUM_SHORT_BURST=0`
 
 If more entities are requested than catalog entries, extras use `ENTITY_PREFIX` fallback naming.
 
@@ -123,12 +133,14 @@ For each data point at time `dt`:
 2. Apply `scale_factor` (per-entity uniqueness)
 3. If a qualification entity: apply its current A/B regime and select its
    stable pair-and-timestamp RNG
-4. If not flat: apply `DAY_MULTIPLIERS` (Mon=1.0 → Sun=0.6), except that
+4. If a short-burst entity: apply `short_burst_multiplier()` (1 outside the
+   single historical window, up to the configured peak inside it)
+5. If not flat: apply `DAY_MULTIPLIERS` (Mon=1.0 → Sun=0.6), except that
    qualification entities deliberately omit weekday variation
-5. Apply variation based on `get_effective_behavior()` (±VARIATION_PCT%)
-6. If not flat: apply `hourly_multiplier()` (sine or Gaussian curve)
-7. Ensure lo ≤ hi and positive values
-8. Return random values in adjusted ranges
+6. Apply variation based on `get_effective_behavior()` (±VARIATION_PCT%)
+7. If not flat: apply `hourly_multiplier()` (sine or Gaussian curve)
+8. Ensure lo ≤ hi and positive values
+9. Return random values in adjusted ranges
 
 ### Incremental A/B Qualification
 
@@ -283,6 +295,11 @@ All settings via environment variables (`.env` file):
 | `NUM_FLAT_NORMAL` | `1` | Flat normal entities |
 | `NUM_FLAT_LOWER_OUTLIER` | `1` | Flat lower outlier entities |
 | `NUM_BEHAVIOR_CHANGE` | `1` | Behavior-change entities (ramp-up → shift) |
+| `NUM_SHORT_BURST` | `1` | Steady entities with one historical spike. `0` omits them |
+| `SHORT_BURST_OFFSET_DAYS` | `37` | Days before generation time that the spike is centered |
+| `SHORT_BURST_DURATION_HOURS` | `24` | Burst width, including both ramps |
+| `SHORT_BURST_RAMP_HOURS` | `2` | Cosine ramp on each side. Twice this must fit in the duration |
+| `SHORT_BURST_MULTIPLIER` | `5` | Plateau height relative to the seasonal baseline |
 | `VARIATION_PCT` | `75` | Outlier variation (±%) |
 | `ANOMALY_DURATIONS` | `12,24,48` | Regular anomaly durations (hours, comma-separated) |
 | `NORMAL_DURATIONS` | `48,72,96,168` | Regular normal durations (hours, comma-separated) |
@@ -359,3 +376,14 @@ Behavior-change entities use a time-dependent multiplier in `generate_metric()` 
 - `shift_pct`: elevated volume (e.g., 130%)
 
 The multiplier is applied **during both backfill and continuous mode** — this is critical because the ramp-up must be visible in the historical data for the ML model to train on it. During continuous mode, the entity stays permanently at `shift_pct`.
+
+### Short-Burst Timeline
+
+`short_burst_multiplier()` places one spike relative to generation time (`reference_time`, set in `main()` from the same instant as behavior-change `backfill_start`):
+
+- Window center: `reference_time - SHORT_BURST_OFFSET_DAYS` (default 37 days)
+- Window width: `SHORT_BURST_DURATION_HOURS` (default 24), so the default spike runs from 37.5 to 36.5 days before generation
+- Edges: cosine ramps of `SHORT_BURST_RAMP_HOURS` (default 2) from 1× up to `SHORT_BURST_MULTIPLIER` (default 5) and back to 1×
+- Everywhere else, including continuous generation: multiplier 1
+
+Backfill passes `variation=0`, and the spike still appears because the multiplier lives in `generate_metric()`. `BACKFILL_DAYS` must be at least 60 when the entity is enabled (default 90) and must cover the start of the window. `scale_factor` is 1 so the configured multiplier is the spike ratio. `DISABLE_ALL_ANOMALIES` does not remove it: the spike is not an anomaly-cycle behavior. A configured `INSTANCE_ID` skips backfill, so the spike is only written on a fresh run.
