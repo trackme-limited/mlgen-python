@@ -67,7 +67,7 @@ Represents a single entity with its own baseline, behavior, and anomaly cycling 
 | `is_in_anomaly` | `bool` | Current anomaly cycling state |
 | `phase_end_time` | `datetime \| None` | When current phase (anomaly/normal) expires |
 | `qualification` | `dict \| None` | Paired A/B scenario definition, role, and timeline |
-| `short_burst` | `dict \| None` | One historical spike: offset, duration, ramps, multiplier, and the generation-time anchor |
+| `short_burst` | `dict \| None` | One historical spike: offset, duration, ramps, multiplier, and the generation-time anchor. `live` is `None` or a second window (`start`, duration, ramps, multiplier) |
 
 Key methods:
 - `is_outlier()` — whether behavior is lower/upper outlier
@@ -112,7 +112,8 @@ centered `SHORT_BURST_OFFSET_DAYS` before generation time, lasts
 `SHORT_BURST_DURATION_HOURS` with cosine ramps of `SHORT_BURST_RAMP_HOURS`
 on each side, and peaks at `SHORT_BURST_MULTIPLIER`. After the window the
 multiplier is 1 and the entity stays normal, so the past spike can keep an
-ML upper bound inflated.
+ML upper bound inflated. `SHORT_BURST_LIVE_AT` can open one more window at
+an absolute UTC start, reusing those ramps. Empty means no second spike.
 
 ### Entity Profile Building (`build_entity_profiles()`)
 
@@ -134,7 +135,7 @@ For each data point at time `dt`:
 3. If a qualification entity: apply its current A/B regime and select its
    stable pair-and-timestamp RNG
 4. If a short-burst entity: apply `short_burst_multiplier()` (1 outside the
-   single historical window, up to the configured peak inside it)
+ historical window and any live window; the higher peak where they overlap)
 5. If not flat: apply `DAY_MULTIPLIERS` (Mon=1.0 → Sun=0.6), except that
    qualification entities deliberately omit weekday variation
 6. Apply variation based on `get_effective_behavior()` (±VARIATION_PCT%)
@@ -300,6 +301,9 @@ All settings via environment variables (`.env` file):
 | `SHORT_BURST_DURATION_HOURS` | `24` | Burst width, including both ramps |
 | `SHORT_BURST_RAMP_HOURS` | `2` | Cosine ramp on each side. Twice this must fit in the duration |
 | `SHORT_BURST_MULTIPLIER` | `5` | Plateau height relative to the seasonal baseline |
+| `SHORT_BURST_LIVE_AT` | *(empty)* | Optional ISO-8601 UTC start of one live burst. Empty disables it |
+| `SHORT_BURST_LIVE_DURATION_HOURS` | `24` | Live burst width, including both ramps. Ignored when the live burst is off |
+| `SHORT_BURST_LIVE_MULTIPLIER` | `5` | Live burst plateau. Ignored when the live burst is off |
 | `VARIATION_PCT` | `75` | Outlier variation (±%) |
 | `ANOMALY_DURATIONS` | `12,24,48` | Regular anomaly durations (hours, comma-separated) |
 | `NORMAL_DURATIONS` | `48,72,96,168` | Regular normal durations (hours, comma-separated) |
@@ -384,6 +388,8 @@ The multiplier is applied **during both backfill and continuous mode** — this 
 - Window center: `reference_time - SHORT_BURST_OFFSET_DAYS` (default 37 days)
 - Window width: `SHORT_BURST_DURATION_HOURS` (default 24), so the default spike runs from 37.5 to 36.5 days before generation
 - Edges: cosine ramps of `SHORT_BURST_RAMP_HOURS` (default 2) from 1× up to `SHORT_BURST_MULTIPLIER` (default 5) and back to 1×
-- Everywhere else, including continuous generation: multiplier 1
+- Everywhere else, including continuous generation: multiplier 1, unless a live window is open
 
-Backfill passes `variation=0`, and the spike still appears because the multiplier lives in `generate_metric()`. `BACKFILL_DAYS` must be at least 60 when the entity is enabled (default 90) and must cover the start of the window. `scale_factor` is 1 so the configured multiplier is the spike ratio. `DISABLE_ALL_ANOMALIES` does not remove it: the spike is not an anomaly-cycle behavior. A configured `INSTANCE_ID` skips backfill, so the spike is only written on a fresh run.
+`SHORT_BURST_LIVE_AT` (empty by default) adds one window on the same entity. The timestamp is the start, normalized to UTC. The width is `SHORT_BURST_LIVE_DURATION_HOURS` (default 24) and the plateau is `SHORT_BURST_LIVE_MULTIPLIER` (default 5). Ramps are `burst_ramp_progress()`, shared with the historical spike via `SHORT_BURST_RAMP_HOURS`. Where the windows overlap, `short_burst_multiplier()` keeps the higher value. The live settings are validated only when the timestamp is set, and the timestamp requires `NUM_SHORT_BURST` greater than zero. A window that falls inside backfill is written with the historical spike; a window after backfill is written by continuous generation.
+
+Backfill passes `variation=0`, and the spike still appears because the multiplier lives in `generate_metric()`. `BACKFILL_DAYS` must be at least 60 when the entity is enabled (default 90) and must cover the start of the window. `scale_factor` is 1 so the configured multiplier is the spike ratio. `DISABLE_ALL_ANOMALIES` does not remove either spike: the switch only stops anomaly cycling. A configured `INSTANCE_ID` skips backfill, so a historical spike, and a live window that is already over, are only written on a fresh run.

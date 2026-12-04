@@ -10,6 +10,8 @@ upper_outlier mode (spike) to test outlier detection thresholds.
 
 One short-burst entity keeps that steady seasonal baseline except for a
 single historical spike, so a short-lived burst can inflate an upper bound.
+An optional live burst can be placed at an absolute UTC time for a one-off
+detection check. It stays off unless SHORT_BURST_LIVE_AT is set.
 
 Each container run gets a unique instance_id, so restarting the container
 creates a fresh instance that can be tracked independently in TrackMe.
@@ -81,6 +83,17 @@ def load_config() -> dict:
         ),
         "short_burst_ramp_hours": int(os.environ.get("SHORT_BURST_RAMP_HOURS", "2")),
         "short_burst_multiplier": float(os.environ.get("SHORT_BURST_MULTIPLIER", "5")),
+        # Optional one-off live burst. Empty SHORT_BURST_LIVE_AT leaves the
+        # historical spike as the only excursion. The timestamp is the start
+        # of the window; ramps are the historical SHORT_BURST_RAMP_HOURS.
+        "short_burst_live_at": os.environ.get("SHORT_BURST_LIVE_AT", "").strip(),
+        "short_burst_live_start": None,
+        "short_burst_live_duration_hours": int(
+            os.environ.get("SHORT_BURST_LIVE_DURATION_HOURS", "24")
+        ),
+        "short_burst_live_multiplier": float(
+            os.environ.get("SHORT_BURST_LIVE_MULTIPLIER", "5")
+        ),
         # Outlier variation percentage (applied as +/- to baseline)
         "variation_pct": int(os.environ.get("VARIATION_PCT", "75")),
         # Anomaly cycling: comma-separated hours for anomaly and normal durations
@@ -160,6 +173,38 @@ def validate_config(config: dict):
     count = config["num_short_burst"]
     if count < 0:
         raise ValueError("NUM_SHORT_BURST must be zero or greater")
+
+    # Parsed once so every short-burst entity shares one UTC instant. Left
+    # as None when the live burst is disabled, which is the default.
+    live_at = config["short_burst_live_at"]
+    live_start = None
+    if live_at:
+        live_start = parse_utc_datetime(live_at, "SHORT_BURST_LIVE_AT")
+        live_duration = config["short_burst_live_duration_hours"]
+        live_multiplier = config["short_burst_live_multiplier"]
+        ramp_hours = config["short_burst_ramp_hours"]
+        if live_duration <= 0:
+            raise ValueError(
+                "SHORT_BURST_LIVE_DURATION_HOURS must be greater than zero"
+            )
+        if live_multiplier <= 1:
+            raise ValueError(
+                "SHORT_BURST_LIVE_MULTIPLIER must be greater than 1"
+            )
+        if ramp_hours < 0:
+            raise ValueError("SHORT_BURST_RAMP_HOURS must be zero or greater")
+        if ramp_hours * 2 > live_duration:
+            raise ValueError(
+                "SHORT_BURST_RAMP_HOURS must fit twice inside "
+                "SHORT_BURST_LIVE_DURATION_HOURS"
+            )
+        if count == 0:
+            raise ValueError(
+                "SHORT_BURST_LIVE_AT requires NUM_SHORT_BURST to be greater "
+                "than zero"
+            )
+    config["short_burst_live_start"] = live_start
+
     if count > 0:
         offset_days = config["short_burst_offset_days"]
         duration_hours = config["short_burst_duration_hours"]
@@ -235,15 +280,13 @@ def validate_config(config: dict):
         parse_utc_datetime(config["qualification_start_time"])
 
 
-def parse_utc_datetime(value: str) -> datetime:
+def parse_utc_datetime(value: str, name: str = "QUALIFICATION_START_TIME") -> datetime:
     """Parse an ISO-8601 timestamp and normalize it to UTC."""
     normalized = value.strip().replace("Z", "+00:00")
     try:
         parsed = datetime.fromisoformat(normalized)
     except ValueError as exc:
-        raise ValueError(
-            "QUALIFICATION_START_TIME must be an ISO-8601 timestamp"
-        ) from exc
+        raise ValueError(f"{name} must be an ISO-8601 timestamp") from exc
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
@@ -370,6 +413,8 @@ BEHAVIOR_CHANGE_CATALOG = [
 # The spike is centered SHORT_BURST_OFFSET_DAYS before generation time, lasts
 # SHORT_BURST_DURATION_HOURS (cosine ramps on each side, plateau at
 # SHORT_BURST_MULTIPLIER), then the series returns to normal and stays there.
+# SHORT_BURST_LIVE_AT can add one more window at an absolute UTC start time,
+# using the same ramps, for a detection-time check. Empty means no second spike.
 # Narrow ranges keep the noise small on top of the usual day/hour seasonality.
 # Timing comes from config so the same shape can be shifted without a new ref.
 SHORT_BURST_CATALOG = [
@@ -416,7 +461,9 @@ class EntityProfile:
 
         # Short burst: one historical spike, then a steady baseline.
         # Dict with keys: offset_days, duration_hours, ramp_hours, multiplier,
-        # reference_time. reference_time is set by main() at generation start.
+        # reference_time, live. reference_time is set by main() at generation
+        # start. live is None, or a second window {start, duration_hours,
+        # ramp_hours, multiplier} opened at an absolute UTC time.
         self.short_burst = short_burst
 
         # Short-cycle anomaly: fixed anomaly duration (hours), normal = 24 - anomaly
@@ -707,6 +754,7 @@ def build_entity_profiles(config: dict, rng: random.Random) -> list[EntityProfil
                     "multiplier": config["short_burst_multiplier"],
                     # Anchored in main() once generation time is known.
                     "reference_time": None,
+                    "live": live_burst_window(config),
                 },
             )
         )
@@ -843,13 +891,68 @@ def log_qualification_checkpoints(
         )
 
 
-def short_burst_multiplier(dt: datetime, burst: dict) -> float:
-    """Return the volume multiplier for one historical burst.
+def live_burst_window(config: dict) -> dict | None:
+    """Return the optional live window, or None when it is disabled.
 
-    The window is centered ``offset_days`` before ``reference_time`` and lasts
-    ``duration_hours``. Cosine ramps of ``ramp_hours`` on each side rise from
-    1 to ``multiplier`` and fall back to 1. Every other timestamp, including
-    continuous generation, returns 1.
+    ``short_burst_live_start`` is set by ``validate_config``. The ramp width
+    is the historical ``SHORT_BURST_RAMP_HOURS`` so both spikes share a shape.
+    """
+    start = config.get("short_burst_live_start")
+    if start is None:
+        return None
+    return {
+        "start": start,
+        "duration_hours": config["short_burst_live_duration_hours"],
+        "ramp_hours": config["short_burst_ramp_hours"],
+        "multiplier": config["short_burst_live_multiplier"],
+    }
+
+
+def burst_ramp_progress(
+    elapsed_hours: float,
+    duration_hours: float,
+    ramp_hours: float,
+) -> float:
+    """Cosine rise, plateau, and cosine fall across one burst window.
+
+    Returns 0 at the opening edge and 1 on the plateau. ``ramp_hours`` of 0
+    is a flat pulse. The caller owns the window bounds.
+    """
+    if ramp_hours <= 0:
+        return 1.0
+    if elapsed_hours <= ramp_hours:
+        return 0.5 * (1.0 - math.cos(math.pi * elapsed_hours / ramp_hours))
+    if elapsed_hours >= duration_hours - ramp_hours:
+        remaining = duration_hours - elapsed_hours
+        return 0.5 * (1.0 - math.cos(math.pi * remaining / ramp_hours))
+    return 1.0
+
+
+def burst_window_multiplier(
+    dt: datetime,
+    start: datetime,
+    duration_hours: float,
+    ramp_hours: float,
+    peak: float,
+) -> float:
+    """Volume multiplier on ``[start, start + duration)``. 1 outside it."""
+    end = start + timedelta(hours=duration_hours)
+    if dt < start or dt >= end:
+        return 1.0
+    elapsed_hours = (dt - start).total_seconds() / 3600.0
+    progress = burst_ramp_progress(elapsed_hours, duration_hours, ramp_hours)
+    return 1.0 + (peak - 1.0) * progress
+
+
+def short_burst_multiplier(dt: datetime, burst: dict) -> float:
+    """Return the volume multiplier for the historical burst and any live one.
+
+    The historical window is centered ``offset_days`` before ``reference_time``
+    and lasts ``duration_hours``. Cosine ramps of ``ramp_hours`` on each side
+    rise from 1 to ``multiplier`` and fall back to 1. An optional ``live``
+    window uses that same ramp and opens at its absolute ``start``. Where the
+    windows overlap, the higher multiplier is used so the spikes do not stack.
+    Every other timestamp returns 1.
     """
     reference = burst["reference_time"]
     if reference is None:
@@ -860,22 +963,24 @@ def short_burst_multiplier(dt: datetime, burst: dict) -> float:
     peak = float(burst["multiplier"])
     center = reference - timedelta(days=burst["offset_days"])
     half = timedelta(hours=duration_hours) / 2
-    start = center - half
-    end = center + half
-    if dt < start or dt >= end:
-        return 1.0
-
-    elapsed_hours = (dt - start).total_seconds() / 3600.0
-    if ramp_hours <= 0:
-        progress = 1.0
-    elif elapsed_hours <= ramp_hours:
-        progress = 0.5 * (1.0 - math.cos(math.pi * elapsed_hours / ramp_hours))
-    elif elapsed_hours >= duration_hours - ramp_hours:
-        remaining = duration_hours - elapsed_hours
-        progress = 0.5 * (1.0 - math.cos(math.pi * remaining / ramp_hours))
-    else:
-        progress = 1.0
-    return 1.0 + (peak - 1.0) * progress
+    historical = burst_window_multiplier(
+        dt,
+        center - half,
+        duration_hours,
+        ramp_hours,
+        peak,
+    )
+    live = burst.get("live")
+    if not live:
+        return historical
+    live_multiplier = burst_window_multiplier(
+        dt,
+        live["start"],
+        float(live["duration_hours"]),
+        float(live["ramp_hours"]),
+        float(live["multiplier"]),
+    )
+    return max(historical, live_multiplier)
 
 
 def initialize_short_burst_timeline(
@@ -886,6 +991,71 @@ def initialize_short_burst_timeline(
     for entity in entities:
         if entity.short_burst is not None:
             entity.short_burst["reference_time"] = reference_time
+
+
+def log_short_burst_plan(
+    entity: EntityProfile,
+    config: dict,
+    reference_time: datetime,
+    logger: logging.Logger,
+):
+    """Log the historical spike and, when set, the one-off live window."""
+    sb = entity.short_burst
+    center = sb["reference_time"] - timedelta(days=sb["offset_days"])
+    logger.info(
+        "    %s: peak %.4gx, %dh wide (%dh ramps each side), "
+        "centered %s (%d days before generation)",
+        entity.ref,
+        sb["multiplier"],
+        sb["duration_hours"],
+        sb["ramp_hours"],
+        center.strftime("%Y-%m-%d %H:%M UTC"),
+        sb["offset_days"],
+    )
+    live = sb.get("live")
+    if not live:
+        return
+
+    duration_hours = float(live["duration_hours"])
+    start = live["start"]
+    end = start + timedelta(hours=duration_hours)
+    logger.info(
+        "    %s live burst: peak %.4gx, %dh wide (%dh ramps each side), "
+        "from %s until %s",
+        entity.ref,
+        live["multiplier"],
+        live["duration_hours"],
+        live["ramp_hours"],
+        start.strftime("%Y-%m-%d %H:%M UTC"),
+        end.strftime("%Y-%m-%d %H:%M UTC"),
+    )
+    half = timedelta(hours=float(sb["duration_hours"])) / 2
+    historical_start = center - half
+    historical_end = center + half
+    if start < historical_end and end > historical_start:
+        logger.warning(
+            "    %s live burst overlaps the historical spike; "
+            "the higher multiplier is used",
+            entity.ref,
+        )
+    backfill_start = reference_time - timedelta(days=config["backfill_days"])
+    if end <= backfill_start:
+        logger.warning(
+            "    %s live burst ends before backfill starts, so it will not be written",
+            entity.ref,
+        )
+    elif config["instance_id"] and end <= reference_time:
+        logger.warning(
+            "    %s live burst is already over and INSTANCE_ID skips backfill, "
+            "so it will not be written",
+            entity.ref,
+        )
+    elif config["instance_id"] and start < reference_time:
+        logger.warning(
+            "    %s live burst started before this run and INSTANCE_ID skips "
+            "backfill, so only the part still ahead is written",
+            entity.ref,
+        )
 
 
 def generate_metric(
@@ -964,9 +1134,9 @@ def generate_metric(
         events_lo = int(events_lo * bc_mult)
         events_hi = int(events_hi * bc_mult)
 
-    # One historical spike on an otherwise steady baseline. Applied during
-    # backfill as well as later reads of that same timestamp. Outside the
-    # window the multiplier is 1, so continuous generation stays normal.
+    # One historical spike on an otherwise steady baseline, plus an optional
+    # live window. Applied whenever the timestamp falls in a window, including
+    # backfill. Outside both windows the multiplier is 1.
     if entity.short_burst is not None:
         burst_mult = short_burst_multiplier(dt, entity.short_burst)
         dcount_lo = int(dcount_lo * burst_mult)
@@ -1189,8 +1359,8 @@ def run_backfill(
         for entity in entities:
             # variation=0 keeps anomaly cycling off so history is a clean
             # baseline. Time-based shapes (behavior change, short burst) still
-            # apply inside generate_metric, which is what places the single
-            # historical spike inside the training window.
+            # apply inside generate_metric. That places the historical spike,
+            # and a live burst whose window falls in this range.
             metric = generate_metric(
                 current_time, entity, 0, instance_id, seasonality_mode, rng,
             )
@@ -1484,20 +1654,11 @@ def main():
                         bc["shift_pct"])
     logger.info("  Short-burst entities (one historical spike, then normal):")
     logger.info("    Count:            %d", burst_count)
+    if burst_count and config["short_burst_live_start"] is None:
+        logger.info("    Live burst:       off")
     for e in entities:
         if e.short_burst is not None:
-            sb = e.short_burst
-            center = sb["reference_time"] - timedelta(days=sb["offset_days"])
-            logger.info(
-                "    %s: peak %.4gx, %dh wide (%dh ramps each side), "
-                "centered %s (%d days before generation)",
-                e.ref,
-                sb["multiplier"],
-                sb["duration_hours"],
-                sb["ramp_hours"],
-                center.strftime("%Y-%m-%d %H:%M UTC"),
-                sb["offset_days"],
-            )
+            log_short_burst_plan(e, config, reference_time, logger)
     qualification_entities = [e for e in entities if e.qualification is not None]
     logger.info("  Qualification profile: %s", config["qualification_profile"] or "off")
     if qualification_entities:

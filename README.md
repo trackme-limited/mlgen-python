@@ -141,8 +141,13 @@ These apply when `NUM_SHORT_BURST` is greater than zero. Defaults place one 24-h
 | `SHORT_BURST_DURATION_HOURS` | `24` | Width of the burst, including both ramps |
 | `SHORT_BURST_RAMP_HOURS` | `2` | Cosine ramp on each side, inside the duration. `0` is a flat pulse. Twice this value must fit in the duration |
 | `SHORT_BURST_MULTIPLIER` | `5` | Plateau height relative to the seasonal baseline (about 5×) |
+| `SHORT_BURST_LIVE_AT` | *(empty)* | Optional ISO-8601 UTC start of one live burst. Empty leaves the historical spike as the only excursion |
+| `SHORT_BURST_LIVE_DURATION_HOURS` | `24` | Width of that live burst, including both ramps. Ignored while `SHORT_BURST_LIVE_AT` is empty |
+| `SHORT_BURST_LIVE_MULTIPLIER` | `5` | Plateau height of the live burst. Ignored while `SHORT_BURST_LIVE_AT` is empty |
 
-`BACKFILL_DAYS` must be at least 60 while this entity is enabled, and long enough to cover the whole burst. The default of 90 does both.
+The live burst uses `SHORT_BURST_RAMP_HOURS` for its cosine edges, so twice that value must also fit in `SHORT_BURST_LIVE_DURATION_HOURS` when the live burst is enabled.
+
+`BACKFILL_DAYS` must be at least 60 while this entity is enabled, and long enough to cover the whole historical burst. The default of 90 does both. `SHORT_BURST_LIVE_AT` requires `NUM_SHORT_BURST` greater than zero.
 
 ### Generation Settings
 
@@ -254,7 +259,7 @@ Drawn from the `BEHAVIOR_CHANGE_CATALOG` (default entity: `cloud:gcp:pubsub:audi
 
 ### Short-Lived Burst (ML Upper-Bound Inflation)
 
-`metrics:short_burst:bounds_inflation` is a steady seasonal series with **one** unusual spike in the past. After that day the signal returns to the baseline and stays there (no anomaly cycling, no second spike). A model trained on the history still sees that spike, which can hold the upper bound up and make later upper outliers hard to detect.
+`metrics:short_burst:bounds_inflation` is a steady seasonal series with **one** unusual spike in the past. After that day the signal returns to the baseline and stays there (no anomaly cycling). A model trained on the history still sees that spike, which can hold the upper bound up and make later upper outliers hard to detect. An optional second window, `SHORT_BURST_LIVE_AT`, can be opened later for a detection-time check. Leave it empty and there is no second spike.
 
 Shape, with the defaults:
 
@@ -278,6 +283,39 @@ docker compose up -d --build
 ```
 
 `docker compose restart` does not reload `.env`. Use `docker compose up -d` after config edits, and `--build` when `ml_gen.py` changed. Startup logs name the entity and the UTC time the spike is centered on. Search for it with `ref=metrics:short_burst:bounds_inflation`. In a last-60-days view the spike is about 5–6 weeks back; points after that day follow the steady seasonal baseline.
+
+#### Live burst
+
+Set `SHORT_BURST_LIVE_AT` to the UTC instant the extra window **opens** (for example `2026-12-05T14:00:00Z`). The window lasts `SHORT_BURST_LIVE_DURATION_HOURS` (default 24) and plateaus at `SHORT_BURST_LIVE_MULTIPLIER` (default 5). The edges are the same cosine ramps as the historical spike (`SHORT_BURST_RAMP_HOURS`). A naive timestamp is read as UTC. Where the two windows overlap, the higher multiplier is used.
+
+Put the live window in continuous generation, after backfill, when the check is a fresh burst the model has not trained on. A timestamp inside the backfill range is written into history with the historical spike. Startup logs the UTC start and end. `DISABLE_ALL_ANOMALIES` does not remove either spike.
+
+To add the live window to a dataset that already exists, set `INSTANCE_ID` to that run’s id (so backfill is not repeated) and set `SHORT_BURST_LIVE_AT` in the future. A live window that is already over is not rewritten when backfill is skipped.
+
+#### QUA runbook: robust training (trackme-app#4312)
+
+Use `metrics:short_burst:bounds_inflation` to check that a short past burst no longer inflates outlier bounds, and that a fresh burst is still flagged. Model it with the default seasonal time factor (day-of-week and hour-of-day). `dcount_hosts` is the narrow series (baseline about 500 before seasonality).
+
+**Baseline.** Leave `INSTANCE_ID` empty so backfill runs, keep `BACKFILL_DAYS` at 90 (60 is the floor), and leave `SHORT_BURST_LIVE_AT` empty. The historical spike is one 24-hour, about 5× day, centered 37 days before generation, with 2-hour cosine ramps. After that day the generator stays on the seasonal baseline.
+
+**Before robust training.** With `splk_outliers_robust_training=0`, or the model field `robust_training=off`, the fit includes that day. Upper bounds on the burst’s weekday and hours stay high, on the order of the spike. A study of this 5× / 24-hour shape saw bounds near 6× the seasonal level. Points after the spike sit on the baseline and are not upper outliers, and a later upper outlier is hard to flag because the bound is already up at the old spike.
+
+**After robust training.** Set `splk_outliers_robust_training=1` and leave the model at `robust_training=inherit`, or set the model to `on`. The change applies on the next scheduled retrain. The short past burst is masked. Affected slots should land within about 5% of the same model with that day excluded by hand (the study saw the bound fall from about 6× to about 1.3×). A point about 50% above the seasonal baseline is an upper outlier again. Setting the switch back to off and retraining restores the previous bounds.
+
+**Live burst check.** After that model exists, schedule one fresh window that training has not seen:
+
+```bash
+# .env: keep the historical spike, and pin the instance if backfill already ran
+# INSTANCE_ID=<id from the first run>
+# SHORT_BURST_LIVE_AT=2026-12-05T14:00:00Z
+# SHORT_BURST_LIVE_DURATION_HOURS=24
+# SHORT_BURST_LIVE_MULTIPLIER=5
+docker compose up -d --build
+```
+
+Score the entity while the window is open. The fresh 5× burst should be flagged as an upper outlier at detection time. Robust training leaves a past spike out of the fit; it should not hide a burst that is happening now.
+
+Opt-in auto-exclusion is a separate switch (`auto_exclusions`, off by default). With it on, the next training pass should exclude the scored window (source feedback) so the new spike does not inflate the bounds. Windows longer than `auto_exclusion_max_hours` (72) are not taken, so keep the live duration at or under 24 hours for this check. With auto-exclusion left off, the burst is still detected, and the following retrain is the robust-training check above.
 
 ### Full versus Incremental Qualification
 
