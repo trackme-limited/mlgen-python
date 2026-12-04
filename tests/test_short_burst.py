@@ -50,6 +50,7 @@ class ShortBurstProfileTests(unittest.TestCase):
         self.assertEqual(2, entity.short_burst["ramp_hours"])
         self.assertEqual(5.0, entity.short_burst["multiplier"])
         self.assertIsNone(entity.short_burst["reference_time"])
+        self.assertIsNone(entity.short_burst["live"])
         self.assertGreaterEqual(config["backfill_days"], 90)
         # Default placement is inside both the 90-day history and a 60-day view.
         self.assertLess(
@@ -117,6 +118,213 @@ class ShortBurstProfileTests(unittest.TestCase):
         config["num_short_burst"] = -1
         with self.assertRaisesRegex(ValueError, "NUM_SHORT_BURST"):
             ml_gen.validate_config(config)
+
+    def test_live_burst_stays_off_when_unset(self):
+        # A bad live duration is ignored until a timestamp turns the burst on.
+        entity, reference = self.anchored_entity(SHORT_BURST_LIVE_DURATION_HOURS="0")
+        self.assertIsNone(entity.short_burst["live"])
+        self.assertEqual(
+            1.0,
+            ml_gen.short_burst_multiplier(reference, entity.short_burst),
+        )
+
+    def test_invalid_live_burst_is_rejected(self):
+        cases = (
+            ({"SHORT_BURST_LIVE_AT": "tomorrow"}, "SHORT_BURST_LIVE_AT"),
+            (
+                {
+                    "SHORT_BURST_LIVE_AT": "2026-12-05T14:00:00Z",
+                    "SHORT_BURST_LIVE_DURATION_HOURS": "0",
+                },
+                "SHORT_BURST_LIVE_DURATION_HOURS",
+            ),
+            (
+                {
+                    "SHORT_BURST_LIVE_AT": "2026-12-05T14:00:00Z",
+                    "SHORT_BURST_LIVE_MULTIPLIER": "1",
+                },
+                "SHORT_BURST_LIVE_MULTIPLIER",
+            ),
+            (
+                {
+                    "SHORT_BURST_LIVE_AT": "2026-12-05T14:00:00Z",
+                    "SHORT_BURST_LIVE_DURATION_HOURS": "2",
+                },
+                "SHORT_BURST_LIVE_DURATION_HOURS",
+            ),
+            (
+                {
+                    "NUM_SHORT_BURST": "0",
+                    "BACKFILL_DAYS": "7",
+                    "SHORT_BURST_LIVE_AT": "2026-12-05T14:00:00Z",
+                },
+                "NUM_SHORT_BURST",
+            ),
+        )
+        for overrides, message in cases:
+            with self.subTest(overrides=overrides):
+                environment = {"DRY_RUN": "true"}
+                environment.update(overrides)
+                with patch.dict(os.environ, environment, clear=True):
+                    config = ml_gen.load_config()
+                with self.assertRaisesRegex(ValueError, message):
+                    ml_gen.validate_config(config)
+
+    def test_live_burst_reuses_the_ramp_and_keeps_the_historical_spike(self):
+        reference = datetime(2026, 8, 3, 12, 0, tzinfo=timezone.utc)
+        live_start = datetime(2026, 8, 3, 18, 0, tzinfo=timezone.utc)
+        entity, _ = self.anchored_entity(
+            reference=reference,
+            SHORT_BURST_LIVE_AT="2026-08-03T20:00:00+02:00",
+            SHORT_BURST_LIVE_DURATION_HOURS="4",
+            SHORT_BURST_LIVE_MULTIPLIER="3",
+            SHORT_BURST_RAMP_HOURS="1",
+        )
+        burst = entity.short_burst
+        self.assertEqual(live_start, burst["live"]["start"])
+        self.assertEqual(4, burst["live"]["duration_hours"])
+        self.assertEqual(1, burst["live"]["ramp_hours"])
+        self.assertEqual(3.0, burst["live"]["multiplier"])
+
+        def multiplier_at(timestamp):
+            return ml_gen.short_burst_multiplier(timestamp, burst)
+
+        center = reference - timedelta(days=37)
+        self.assertEqual(5.0, multiplier_at(center))
+        self.assertEqual(1.0, multiplier_at(center + timedelta(hours=12)))
+        self.assertEqual(1.0, multiplier_at(live_start - timedelta(seconds=1)))
+        # Opening edge of the cosine ramp is still 1x.
+        self.assertEqual(1.0, multiplier_at(live_start))
+        self.assertAlmostEqual(
+            2.0, multiplier_at(live_start + timedelta(minutes=30)), places=6
+        )
+        self.assertEqual(3.0, multiplier_at(live_start + timedelta(hours=2)))
+        self.assertAlmostEqual(
+            2.0,
+            multiplier_at(live_start + timedelta(hours=3, minutes=30)),
+            places=6,
+        )
+        # The end is exclusive, then the series is back to the baseline.
+        self.assertEqual(1.0, multiplier_at(live_start + timedelta(hours=4)))
+        self.assertEqual(1.0, multiplier_at(reference))
+
+    def test_live_defaults_match_the_historical_shape(self):
+        entity, _ = self.anchored_entity(
+            SHORT_BURST_LIVE_AT="2026-12-05T14:00:00"
+        )
+        live = entity.short_burst["live"]
+        self.assertEqual(
+            datetime(2026, 12, 5, 14, 0, tzinfo=timezone.utc),
+            live["start"],
+        )
+        self.assertEqual(24, live["duration_hours"])
+        self.assertEqual(2, live["ramp_hours"])
+        self.assertEqual(5.0, live["multiplier"])
+
+    def test_overlapping_bursts_use_the_higher_multiplier(self):
+        reference = datetime(2026, 8, 3, 12, 0, tzinfo=timezone.utc)
+        center = reference - timedelta(days=37)
+        live_start = center - timedelta(hours=12)
+        entity, _ = self.anchored_entity(
+            reference=reference,
+            SHORT_BURST_LIVE_AT=live_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            SHORT_BURST_LIVE_DURATION_HOURS="24",
+            SHORT_BURST_LIVE_MULTIPLIER="8",
+        )
+        burst = entity.short_burst
+        # Same window: historical peak 5, live peak 8. Ramps must not stack.
+        self.assertEqual(8.0, ml_gen.short_burst_multiplier(center, burst))
+        self.assertAlmostEqual(
+            4.5,
+            ml_gen.short_burst_multiplier(center - timedelta(hours=11), burst),
+            places=6,
+        )
+        self.assertEqual(
+            1.0,
+            ml_gen.short_burst_multiplier(center + timedelta(hours=12), burst),
+        )
+
+    def test_flat_live_pulse_holds_the_plateau_for_the_whole_window(self):
+        live_start = datetime(2026, 8, 4, 0, 0, tzinfo=timezone.utc)
+        entity, _ = self.anchored_entity(
+            SHORT_BURST_LIVE_AT="2026-08-04T00:00:00Z",
+            SHORT_BURST_LIVE_DURATION_HOURS="4",
+            SHORT_BURST_LIVE_MULTIPLIER="5",
+            SHORT_BURST_RAMP_HOURS="0",
+        )
+        burst = entity.short_burst
+        self.assertEqual(5.0, ml_gen.short_burst_multiplier(live_start, burst))
+        self.assertEqual(
+            5.0,
+            ml_gen.short_burst_multiplier(live_start + timedelta(hours=3), burst),
+        )
+        self.assertEqual(
+            1.0,
+            ml_gen.short_burst_multiplier(live_start + timedelta(hours=4), burst),
+        )
+
+    def test_live_burst_is_emitted_without_replacing_the_historical_spike(self):
+        reference = datetime(2026, 8, 3, 12, 0, tzinfo=timezone.utc)
+        live_start = reference + timedelta(hours=6)
+        entity, _ = self.anchored_entity(
+            reference=reference,
+            SHORT_BURST_LIVE_AT="2026-08-03T18:00:00Z",
+            SHORT_BURST_LIVE_DURATION_HOURS="6",
+            SHORT_BURST_LIVE_MULTIPLIER="5",
+            SHORT_BURST_RAMP_HOURS="1",
+        )
+        historical = ml_gen.generate_metric(
+            reference - timedelta(days=37),
+            entity,
+            0,
+            "test",
+            "curve",
+            random.Random(1),
+        )
+        normal = ml_gen.generate_metric(
+            reference - timedelta(days=44),
+            entity,
+            0,
+            "test",
+            "curve",
+            random.Random(2),
+        )
+        live_at = live_start + timedelta(hours=3)
+        live = ml_gen.generate_metric(
+            live_at, entity, 0, "test", "curve", random.Random(3)
+        )
+        live_baseline = ml_gen.generate_metric(
+            live_at - timedelta(days=7),
+            entity,
+            0,
+            "test",
+            "curve",
+            random.Random(4),
+        )
+        self.assertGreater(historical["events_count"], normal["events_count"] * 4.7)
+        self.assertGreater(live["events_count"], live_baseline["events_count"] * 4.7)
+        self.assertLess(live["events_count"], live_baseline["events_count"] * 5.3)
+        self.assertGreater(live["dcount_hosts"], live_baseline["dcount_hosts"] * 4.7)
+        self.assertEqual("metrics:short_burst:bounds_inflation", live["ref"])
+
+    def test_live_window_is_shared_by_extra_entities(self):
+        _, bursts = self.burst_entities(
+            NUM_SHORT_BURST="2",
+            SHORT_BURST_LIVE_AT="2026-12-05T14:00:00Z",
+            SHORT_BURST_LIVE_DURATION_HOURS="6",
+            SHORT_BURST_LIVE_MULTIPLIER="4",
+        )
+        starts = [entity.short_burst["live"]["start"] for entity in bursts]
+        self.assertEqual(
+            [
+                datetime(2026, 12, 5, 14, 0, tzinfo=timezone.utc),
+                datetime(2026, 12, 5, 14, 0, tzinfo=timezone.utc),
+            ],
+            starts,
+        )
+        self.assertTrue(
+            all(entity.short_burst["live"]["multiplier"] == 4.0 for entity in bursts)
+        )
 
     def test_multiplier_ramps_inside_one_day_and_nowhere_else(self):
         entity, reference = self.anchored_entity()

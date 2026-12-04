@@ -21,6 +21,11 @@ echo " Flat Normal:         ${NUM_FLAT_NORMAL:-1}"
 echo " Flat Lower Outliers: ${NUM_FLAT_LOWER_OUTLIER:-1}"
 echo " Behavior Change:     ${NUM_BEHAVIOR_CHANGE:-1}"
 echo " Short Burst:         ${NUM_SHORT_BURST:-1} (x${SHORT_BURST_MULTIPLIER:-5}, ${SHORT_BURST_DURATION_HOURS:-24}h, ${SHORT_BURST_OFFSET_DAYS:-37}d ago)"
+if [ -n "${SHORT_BURST_LIVE_AT:-}" ]; then
+    echo " Short Burst Live:    ${SHORT_BURST_LIVE_AT} (x${SHORT_BURST_LIVE_MULTIPLIER:-5}, ${SHORT_BURST_LIVE_DURATION_HOURS:-24}h)"
+else
+    echo " Short Burst Live:    off"
+fi
 echo " Qualification:       ${QUALIFICATION_PROFILE:-incremental_ab}"
 echo " Variation:           ${VARIATION_PCT:-75}%"
 echo " Entity Prefix:       ${ENTITY_PREFIX:-custom}"
