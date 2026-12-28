@@ -22,7 +22,7 @@ mlgen-python/
 
 Version is stored in `version.json` at the repo root:
 ```json
-{"version": "1.2.0", "app_id": "mlgen-python", "description": "..."}
+{"version": "1.2.1", "app_id": "mlgen-python", "description": "..."}
 ```
 `ml_gen.py` reads `__version__` from this file at import time.
 
